@@ -40,10 +40,25 @@ init(_) ->
         intensity => 10,
         period => 60
     },
-    ChildSpecs = [API],
+    ChildSpecs = [API | event_consumer()],
     {ok, {SupFlags, ChildSpecs}}.
 
 %% Internal functions
+
+%% Consumes events only where configured to
+event_consumer() ->
+    case application:get_env(?APP, event_consumer) of
+        {ok, Config} ->
+            [
+                #{
+                    id => event_consumer,
+                    start => {cs_event_consumer_sup, start_link, [Config]},
+                    type => supervisor
+                }
+            ];
+        undefined ->
+            []
+    end.
 
 dbinit() ->
     case code:priv_dir(?APP) of
