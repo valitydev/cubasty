@@ -5,8 +5,6 @@
 -include_lib("damsel/include/dmsl_base_thrift.hrl").
 -include_lib("damsel/include/dmsl_customer_thrift.hrl").
 -include_lib("damsel/include/dmsl_domain_thrift.hrl").
--include_lib("damsel/include/dmsl_payproc_thrift.hrl").
--include_lib("mg_proto/include/mg_proto_event_sink_thrift.hrl").
 
 %% Age, in seconds, an affinity is backdated to before a one day TTL is applied to it
 -define(TEN_DAYS, 10 * 24 * 60 * 60).
@@ -115,7 +113,7 @@
 ]).
 
 -export([
-    invoice_event_fixture_test/1,
+    invoice_event_captured_test/1,
     invoice_event_statuses_test/1,
     invoice_event_several_changes_test/1,
     invoice_event_redelivery_test/1,
@@ -226,7 +224,7 @@ groups() ->
             finish_operation_withdrawal_test
         ]},
         {invoice_events, [parallel], [
-            invoice_event_fixture_test,
+            invoice_event_captured_test,
             invoice_event_statuses_test,
             invoice_event_several_changes_test,
             invoice_event_redelivery_test,
@@ -1818,15 +1816,24 @@ finish_operation_withdrawal_test(Config) ->
 
 %% Invoice events
 
-%% A capture as hellgate writes it and cdc_notifier publishes it, made by their own code
-invoice_event_fixture_test(Config) ->
+%% A capture as hellgate writes it: the payment change with the time it occurred and the
+%% invoice paid in the same event
+invoice_event_captured_test(Config) ->
     Client = ?config(client, Config),
     InvoiceID = <<"cdc-fixture-invoice">>,
     ok = forget_payment(InvoiceID, <<"1">>),
     {CustomerID, Party} = create_affinity_customer(<<"party-event-fixture">>, Client),
     Payment = {payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = <<"1">>}},
     {ok, _} = record_attempt(CustomerID, Party, Payment, 1, {5, 50}, #domain_RoutingAffinity{}, Client),
-    {ok, Event} = file:read_file(filename:join(?config(data_dir, Config), "invoice_captured.bin")),
+    At = <<"2026-12-04T10:00:00Z">>,
+    Event = cs_ct_invoice_event:invoice_event(
+        InvoiceID,
+        [
+            cs_ct_invoice_event:payment_status_changed(<<"1">>, ?CAPTURED, At),
+            cs_ct_invoice_event:invoice_status_changed({paid, #domain_InvoicePaid{}})
+        ],
+        #{event_id => 7, created_at => At}
+    ),
     ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
     ?assertEqual([{<<"1">>, succeeded}], payment_statuses(CustomerID, Party, Client)),
     ok.
@@ -1848,7 +1855,11 @@ invoice_event_statuses_test(Config) ->
         fun({Status, Final}) ->
             #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = payment_ref(CustomerID),
             {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
-            {ok, _} = cs_event_consumer:handle_event(invoice_event(InvoiceID, [status_changed(PaymentID, Status)])),
+            {ok, _} = cs_event_consumer:handle_event(
+                cs_ct_invoice_event:invoice_event(InvoiceID, [
+                    cs_ct_invoice_event:payment_status_changed(PaymentID, Status)
+                ])
+            ),
             {PaymentID, Final}
         end,
         Cases
@@ -1866,10 +1877,10 @@ invoice_event_several_changes_test(Config) ->
     {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 51}, Affinity, Client),
     Next = {payment, Ref#customer_PaymentRef{payment_id = Captured}},
     {ok, _} = record_attempt(CustomerID, Party, Next, 1, {5, 51}, Affinity, Client),
-    Event = invoice_event(InvoiceID, [
-        {invoice_status_changed, #payproc_InvoiceStatusChanged{status = {unpaid, #domain_InvoiceUnpaid{}}}},
-        status_changed(Failed, ?FAILED),
-        status_changed(Captured, ?CAPTURED)
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:invoice_status_changed({unpaid, #domain_InvoiceUnpaid{}}),
+        cs_ct_invoice_event:payment_status_changed(Failed, ?FAILED),
+        cs_ct_invoice_event:payment_status_changed(Captured, ?CAPTURED)
     ]),
     ?assertEqual({ok, [finished, finished]}, cs_event_consumer:handle_event(Event)),
     ?assertEqual(
@@ -1887,7 +1898,9 @@ invoice_event_redelivery_test(Config) ->
     {CustomerID, Party} = create_affinity_customer(<<"party-event-redelivery">>, Client),
     #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = Ref = payment_ref(CustomerID),
     {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 52}, #domain_RoutingAffinity{}, Client),
-    Event = invoice_event(InvoiceID, [status_changed(PaymentID, ?FAILED)]),
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:payment_status_changed(PaymentID, ?FAILED)
+    ]),
     ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
     ?assertEqual({ok, [ignored]}, cs_event_consumer:handle_event(Event)),
     {ok, [Bound]} = cs_client:get_terminal_affinities(CustomerID, Client),
@@ -1902,33 +1915,77 @@ invoice_event_unknown_change_test(Config) ->
     {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
     %% an InvoiceChange union set to field 999, an i32
     Unknown = <<8:8, 999:16, 42:32, 0:8>>,
-    Known = encode({struct, union, {dmsl_payproc_thrift, 'InvoiceChange'}}, status_changed(PaymentID, ?CAPTURED)),
+    Known = cs_ct_invoice_event:encode(
+        {struct, union, {dmsl_payproc_thrift, 'InvoiceChange'}},
+        cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+    ),
     %% EventPayload.invoice_changes, a list of two structs
     Payload = <<15:8, 1:16, 12:8, 2:32, Unknown/binary, Known/binary, 0:8>>,
-    Event = sink_event(<<"invoice">>, InvoiceID, now_rfc3339(), 1, {bin, Payload}),
+    Event = cs_ct_invoice_event:sink_event(#{
+        source_ns => <<"invoice">>,
+        source_id => InvoiceID,
+        created_at => now_rfc3339(),
+        format_version => 1,
+        data => {bin, Payload}
+    }),
     ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
     ?assertEqual([{PaymentID, succeeded}], payment_statuses(CustomerID, Party, Client)),
     ok.
 
 invoice_event_undecodable_test(_Config) ->
-    Empty = encode({struct, union, {dmsl_payproc_thrift, 'EventPayload'}}, {invoice_changes, []}),
+    Empty = cs_ct_invoice_event:encode({struct, union, {dmsl_payproc_thrift, 'EventPayload'}}, {invoice_changes, []}),
     Truncated = <<15:8, 1:16, 12:8, 1:32>>,
     ?assertMatch({error, _}, cs_event_consumer:handle_event(<<"garbage">>)),
     ?assertMatch(
-        {error, _}, cs_event_consumer:handle_event(sink_event(<<"invoice">>, <<"i">>, now_rfc3339(), 2, {bin, Empty}))
-    ),
-    ?assertMatch(
-        {error, _}, cs_event_consumer:handle_event(sink_event(<<"invoice">>, <<"i">>, now_rfc3339(), 1, {str, <<>>}))
+        {error, _},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 2,
+                data => {bin, Empty}
+            })
+        )
     ),
     ?assertMatch(
         {error, _},
-        cs_event_consumer:handle_event(sink_event(<<"invoice">>, <<"i">>, now_rfc3339(), 1, {bin, Truncated}))
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {str, <<>>}
+            })
+        )
+    ),
+    ?assertMatch(
+        {error, _},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {bin, Truncated}
+            })
+        )
     ),
     %% events of other machines are none of its business
     ?assertEqual(
-        {ok, []}, cs_event_consumer:handle_event(sink_event(<<"party">>, <<"i">>, now_rfc3339(), 1, {bin, <<>>}))
+        {ok, []},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"party">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {bin, <<>>}
+            })
+        )
     ),
-    ?assertEqual({ok, []}, cs_event_consumer:handle_event(invoice_event(<<"i">>, []))),
+    ?assertEqual({ok, []}, cs_event_consumer:handle_event(cs_ct_invoice_event:invoice_event(<<"i">>, []))),
     ok.
 
 %% A success moves last_used_at to when it happened: one applied late does not refresh the
@@ -1941,7 +1998,11 @@ invoice_event_time_test(Config) ->
         {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 53}, #domain_RoutingAffinity{}, Client),
         BoundUsedAt = affinity_last_used_at(CustomerID),
         {ok, [finished]} = cs_event_consumer:handle_event(
-            invoice_event(InvoiceID, [status_changed(PaymentID, ?CAPTURED)], rfc3339(At))
+            cs_ct_invoice_event:invoice_event(
+                InvoiceID, [cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)], #{
+                    created_at => rfc3339(At)
+                }
+            )
         ),
         {BoundUsedAt, affinity_last_used_at(CustomerID)}
     end,
@@ -1976,7 +2037,9 @@ event_consumer_retry_test(Config) ->
             3,
             meck:seq([{error, unavailable}, meck:exec(fun pool_timeout/3), meck:passthrough()])
         ),
-        Event = invoice_event(InvoiceID, [status_changed(PaymentID, ?CAPTURED)]),
+        Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+            cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+        ]),
         ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
         ?assertEqual(3, meck:num_calls(cs_terminal_affinity_database, finish_operation, 3))
     after
@@ -2063,7 +2126,9 @@ consume_test(PartyID, BeforeEvent, Config) ->
     ok = brod:start_client(Endpoints, cs_test_producer, [{auto_start_producers, true}]),
     try
         ok = BeforeEvent(Sup),
-        Event = invoice_event(InvoiceID, [status_changed(PaymentID, ?CAPTURED)]),
+        Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+            cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+        ]),
         ok = brod:produce_sync(cs_test_producer, Topic, 0, <<"invoice ", InvoiceID/binary>>, Event),
         ?assertEqual(
             [{PaymentID, succeeded}],
@@ -2087,36 +2152,6 @@ kill_consumer_client() ->
 
 %% Internal functions
 
-%% Events, encoded as cdc_notifier publishes them
-
-invoice_event(InvoiceID, Changes) ->
-    invoice_event(InvoiceID, Changes, now_rfc3339()).
-
-invoice_event(InvoiceID, Changes, At) ->
-    Payload = encode({struct, union, {dmsl_payproc_thrift, 'EventPayload'}}, {invoice_changes, Changes}),
-    sink_event(<<"invoice">>, InvoiceID, At, 1, {bin, Payload}).
-
-sink_event(NS, ID, At, FormatVersion, Data) ->
-    Event = #mg_evsink_MachineEvent{
-        source_ns = NS,
-        source_id = ID,
-        event_id = 1,
-        created_at = At,
-        format_version = FormatVersion,
-        data = Data
-    },
-    encode({struct, union, {mg_proto_event_sink_thrift, 'SinkEvent'}}, {event, Event}).
-
-status_changed(PaymentID, Status) ->
-    {invoice_payment_change, #payproc_InvoicePaymentChange{
-        id = PaymentID,
-        payload = {invoice_payment_status_changed, #payproc_InvoicePaymentStatusChanged{status = Status}}
-    }}.
-
-encode(Type, Data) ->
-    {ok, Codec} = thrift_strict_binary_codec:write(thrift_strict_binary_codec:new(), Type, Data),
-    thrift_strict_binary_codec:close(Codec).
-
 %% The payment finished as its event would tell
 finish({payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID}}, Status) ->
     PaymentStatus =
@@ -2124,7 +2159,9 @@ finish({payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = Payme
             succeeded -> ?CAPTURED;
             failed -> ?FAILED
         end,
-    Event = invoice_event(InvoiceID, [status_changed(PaymentID, PaymentStatus)]),
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:payment_status_changed(PaymentID, PaymentStatus)
+    ]),
     {ok, [Result]} = cs_event_consumer:handle_event(Event),
     {ok, Result}.
 
