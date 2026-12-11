@@ -12,7 +12,8 @@
     payment_to_thrift/1,
     withdrawal_to_thrift/1,
     recurrent_token_to_thrift/1,
-    terminal_affinity_to_thrift/1
+    terminal_affinity_to_thrift/1,
+    maybe_terminal_affinity_to_thrift/1
 ]).
 
 -export_type([
@@ -123,14 +124,16 @@ payment_to_thrift(Payment) ->
     #customer_CustomerPayment{
         invoice_id = maps:get(invoice_id, Payment),
         payment_id = maps:get(payment_id, Payment),
-        created_at = format_timestamp_required(maps:get(created_at, Payment))
+        created_at = format_timestamp_required(maps:get(created_at, Payment)),
+        status = maps:get(status, Payment, undefined)
     }.
 
 -spec withdrawal_to_thrift(withdrawal_ref()) -> dmsl_customer_thrift:'CustomerWithdrawal'().
 withdrawal_to_thrift(Withdrawal) ->
     #customer_CustomerWithdrawal{
         withdrawal_id = maps:get(withdrawal_id, Withdrawal),
-        created_at = format_timestamp_required(maps:get(created_at, Withdrawal))
+        created_at = format_timestamp_required(maps:get(created_at, Withdrawal)),
+        status = maps:get(status, Withdrawal, undefined)
     }.
 
 -spec recurrent_token_to_thrift(recurrent_token()) -> dmsl_customer_thrift:'RecurrentToken'().
@@ -151,8 +154,16 @@ terminal_affinity_to_thrift(Affinity) ->
         terminal_ref = binary_to_terminal_ref(maps:get(terminal_ref, Affinity)),
         bind_seq = maps:get(bind_seq, Affinity),
         bound_at = format_timestamp_required(maps:get(bound_at, Affinity)),
-        last_used_at = format_timestamp_required(maps:get(last_used_at, Affinity))
+        last_used_at = format_timestamp_required(maps:get(last_used_at, Affinity)),
+        consecutive_failures = maps:get(consecutive_failures, Affinity)
     }.
+
+-spec maybe_terminal_affinity_to_thrift(terminal_affinity() | undefined) ->
+    dmsl_customer_thrift:'TerminalAffinity'() | undefined.
+maybe_terminal_affinity_to_thrift(undefined) ->
+    undefined;
+maybe_terminal_affinity_to_thrift(Affinity) ->
+    terminal_affinity_to_thrift(Affinity).
 
 %% Internal functions
 
