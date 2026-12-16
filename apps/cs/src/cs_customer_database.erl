@@ -404,10 +404,10 @@ add_payment(CustomerID, PartyID, InvoiceId, PaymentId) ->
 
 %% Payments made in the party
 -spec get_payments(customer_id(), binary(), non_neg_integer(), non_neg_integer()) ->
-    {ok, [{invoice_id(), payment_id(), binary()}], non_neg_integer()} | {error, term()}.
+    {ok, [{invoice_id(), payment_id(), binary(), binary() | null}], non_neg_integer()} | {error, term()}.
 get_payments(CustomerID, PartyRef, Limit, Offset) ->
     Query = """
-    SELECT pr.invoice_id, pr.payment_id, pr.created_at, COUNT(*) OVER() AS total
+    SELECT pr.invoice_id, pr.payment_id, pr.created_at, pr.status, COUNT(*) OVER() AS total
     FROM payment_ref pr
     JOIN party p ON p.id = pr.party_id
     WHERE pr.customer_id = $1
@@ -415,7 +415,7 @@ get_payments(CustomerID, PartyRef, Limit, Offset) ->
     ORDER BY pr.created_at DESC
     LIMIT $3 OFFSET $4
     """,
-    RowMapper = fun({InvId, PayId, CreatedAt, _Total}) -> {InvId, PayId, CreatedAt} end,
+    RowMapper = fun({InvId, PayId, CreatedAt, Status, _Total}) -> {InvId, PayId, CreatedAt, Status} end,
     query_with_total(?POOL, Query, [CustomerID, PartyRef, Limit, Offset], RowMapper).
 
 %% The party of a withdrawal is the one it is first added in
@@ -450,10 +450,10 @@ add_withdrawal(CustomerID, PartyID, WithdrawalID) ->
 
 %% Withdrawals made in the party
 -spec get_withdrawals(customer_id(), binary(), non_neg_integer(), non_neg_integer()) ->
-    {ok, [{withdrawal_id(), binary()}], non_neg_integer()} | {error, term()}.
+    {ok, [{withdrawal_id(), binary(), binary() | null}], non_neg_integer()} | {error, term()}.
 get_withdrawals(CustomerID, PartyRef, Limit, Offset) ->
     Query = """
-    SELECT w.withdrawal_id, w.created_at, COUNT(*) OVER() AS total
+    SELECT w.withdrawal_id, w.created_at, w.status, COUNT(*) OVER() AS total
     FROM withdrawal_ref w
     JOIN party p ON p.id = w.party_id
     WHERE w.customer_id = $1
@@ -461,7 +461,7 @@ get_withdrawals(CustomerID, PartyRef, Limit, Offset) ->
     ORDER BY w.created_at DESC
     LIMIT $3 OFFSET $4
     """,
-    RowMapper = fun({WithdrawalID, CreatedAt, _Total}) -> {WithdrawalID, CreatedAt} end,
+    RowMapper = fun({WithdrawalID, CreatedAt, Status, _Total}) -> {WithdrawalID, CreatedAt, Status} end,
     query_with_total(?POOL, Query, [CustomerID, PartyRef, Limit, Offset], RowMapper).
 
 %% Internal functions

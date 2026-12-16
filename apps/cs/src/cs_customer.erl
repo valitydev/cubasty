@@ -67,12 +67,16 @@
 -type payment_ref() :: #{
     invoice_id := binary(),
     payment_id := binary(),
-    created_at => binary()
+    created_at => binary(),
+    status => operation_status()
 }.
 -type withdrawal_ref() :: #{
     withdrawal_id := binary(),
-    created_at => binary()
+    created_at => binary(),
+    status => operation_status()
 }.
+%% Unknown for operations added before statuses were kept
+-type operation_status() :: pending | succeeded | failed | undefined.
 
 %% API
 
@@ -248,9 +252,10 @@ do_get_payments(CustomerID, PartyRefJson, Limit, Offset) ->
                 #{
                     invoice_id => InvId,
                     payment_id => PayId,
-                    created_at => CreatedAt
+                    created_at => CreatedAt,
+                    status => decode_operation_status(Status)
                 }
-             || {InvId, PayId, CreatedAt} <- Payments
+             || {InvId, PayId, CreatedAt, Status} <- Payments
             ],
             {ok, PaymentMaps, Token};
         Error ->
@@ -279,8 +284,12 @@ do_get_withdrawals(CustomerID, PartyRefJson, Limit, Offset) ->
         {ok, Withdrawals, Total} ->
             Token = make_continuation_token(Offset, length(Withdrawals), Total),
             WithdrawalMaps = [
-                #{withdrawal_id => WithdrawalID, created_at => CreatedAt}
-             || {WithdrawalID, CreatedAt} <- Withdrawals
+                #{
+                    withdrawal_id => WithdrawalID,
+                    created_at => CreatedAt,
+                    status => decode_operation_status(Status)
+                }
+             || {WithdrawalID, CreatedAt, Status} <- Withdrawals
             ],
             {ok, WithdrawalMaps, Token};
         Error ->
@@ -299,9 +308,9 @@ with_state({ok, Customer}) ->
     {ok, Withdrawals, _} = cs_customer_database:get_withdrawals(CustomerID, PartyRef, 1000, 0),
     PaymentRefs = [
         #{invoice_id => InvId, payment_id => PayId}
-     || {InvId, PayId, _} <- Payments
+     || {InvId, PayId, _, _} <- Payments
     ],
-    WithdrawalRefs = [#{withdrawal_id => WithdrawalID} || {WithdrawalID, _} <- Withdrawals],
+    WithdrawalRefs = [#{withdrawal_id => WithdrawalID} || {WithdrawalID, _, _} <- Withdrawals],
     {ok, #{
         customer => Customer,
         bank_card_refs => BankCardIds,
@@ -310,6 +319,12 @@ with_state({ok, Customer}) ->
     }};
 with_state({error, _} = Error) ->
     Error.
+
+-spec decode_operation_status(binary() | null) -> operation_status().
+decode_operation_status(<<"pending">>) -> pending;
+decode_operation_status(<<"succeeded">>) -> succeeded;
+decode_operation_status(<<"failed">>) -> failed;
+decode_operation_status(null) -> undefined.
 
 -spec maybe_normalize_email(email() | undefined) -> {ok, email() | undefined} | {error, invalid_email}.
 maybe_normalize_email(undefined) -> {ok, undefined};

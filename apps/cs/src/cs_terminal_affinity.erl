@@ -1,10 +1,12 @@
 -module(cs_terminal_affinity).
 
 -include_lib("damsel/include/dmsl_customer_thrift.hrl").
+-include_lib("damsel/include/dmsl_domain_thrift.hrl").
 
 -export([
     list/1,
     bind/6,
+    record_attempt/1,
     release/3,
     release_by_customer/2,
     release_by_terminal/2
@@ -56,6 +58,39 @@ bind(CustomerID, PartyRef, ProviderRef, TerminalRef, Ttl, Payment) ->
     case payment_to_map(Payment) of
         {ok, PaymentMap} ->
             do_bind(CustomerID, PartyRef, ProviderRef, TerminalRef, Ttl, PaymentMap);
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Validates the request before it reaches the transaction: a malformed one is the
+%% caller's error, not a database one
+-spec record_attempt(dmsl_customer_thrift:'RecordAttemptParams'()) ->
+    {ok, affinity() | undefined}
+    | {error,
+        not_found
+        | invalid_request
+        | invalid_operation
+        | invalid_attempt
+        | invalid_max_failures
+        | operation_of_other_customer
+        | attempt_conflict
+        | term()}.
+record_attempt(#customer_RecordAttemptParams{
+    customer_id = CustomerID,
+    party_ref = PartyRef,
+    operation = Operation,
+    attempt = Attempt,
+    provider_ref = ProviderRef,
+    terminal_ref = TerminalRef,
+    affinity = Affinity
+}) ->
+    case validate_attempt(Operation, Attempt, Affinity) of
+        {ok, {OperationMap, Binding}} ->
+            {ProviderRefJson, TerminalRefJson} = refs_to_json(ProviderRef, TerminalRef),
+            PartyRefJson = ref_to_json(PartyRef, {struct, struct, {dmsl_domain_thrift, 'PartyConfigRef'}}),
+            cs_terminal_affinity_database:record_attempt(
+                CustomerID, PartyRefJson, OperationMap, Attempt, ProviderRefJson, TerminalRefJson, Binding
+            );
         {error, _} = Error ->
             Error
     end.
@@ -130,6 +165,53 @@ payment_to_map(#customer_PaymentRef{invoice_id = InvoiceID, payment_id = Payment
     {ok, #{invoice_id => InvoiceID, payment_id => PaymentID}};
 payment_to_map(_Payment) ->
     {error, invalid_payment}.
+
+-spec operation_to_map(dmsl_customer_thrift:'OperationRef'()) ->
+    {ok, cs_terminal_affinity_database:operation()} | {error, invalid_operation}.
+operation_to_map({payment, Payment}) ->
+    case payment_to_map(Payment) of
+        {ok, PaymentMap} -> {ok, {payment, PaymentMap}};
+        {error, invalid_payment} -> {error, invalid_operation}
+    end;
+operation_to_map({withdrawal, #customer_WithdrawalRef{withdrawal_id = WithdrawalID}}) when
+    is_binary(WithdrawalID), WithdrawalID =/= <<>>
+->
+    {ok, {withdrawal, WithdrawalID}};
+operation_to_map(_Operation) ->
+    {error, invalid_operation}.
+
+-spec validate_attempt(
+    dmsl_customer_thrift:'OperationRef'(), integer(), dmsl_domain_thrift:'RoutingAffinity'() | undefined
+) ->
+    {ok, {cs_terminal_affinity_database:operation(), cs_terminal_affinity_database:binding() | undefined}}
+    | {error, invalid_operation | invalid_attempt | invalid_request | invalid_max_failures}.
+validate_attempt(_Operation, Attempt, _Affinity) when not (is_integer(Attempt) andalso Attempt >= 1) ->
+    {error, invalid_attempt};
+validate_attempt(Operation, _Attempt, Affinity) ->
+    case operation_to_map(Operation) of
+        {ok, OperationMap} ->
+            case affinity_to_binding(Affinity) of
+                {ok, Binding} -> {ok, {OperationMap, Binding}};
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec affinity_to_binding(dmsl_domain_thrift:'RoutingAffinity'() | undefined) ->
+    {ok, cs_terminal_affinity_database:binding() | undefined}
+    | {error, invalid_request | invalid_max_failures}.
+affinity_to_binding(undefined) ->
+    {ok, undefined};
+affinity_to_binding(#domain_RoutingAffinity{max_failures = MaxFailures}) when
+    MaxFailures =/= undefined, not (is_integer(MaxFailures) andalso MaxFailures >= 1)
+->
+    {error, invalid_max_failures};
+affinity_to_binding(#domain_RoutingAffinity{ttl = Ttl, max_failures = MaxFailures}) ->
+    case ttl_to_cutoff(Ttl) of
+        {ok, Cutoff} -> {ok, #{cutoff => Cutoff, max_failures => MaxFailures}};
+        {error, _} = Error -> Error
+    end.
 
 %% Every ttl variant names the moment an affinity expires; here it is turned into what the
 %% database layer compares with its own clock, the one that stamps bound_at and last_used_at:

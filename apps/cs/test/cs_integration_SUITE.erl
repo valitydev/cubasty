@@ -9,6 +9,9 @@
 %% Age, in seconds, an affinity is backdated to before a one day TTL is applied to it
 -define(TEN_DAYS, 10 * 24 * 60 * 60).
 
+-define(CAPTURED, {captured, #domain_InvoicePaymentCaptured{}}).
+-define(FAILED, {failed, #domain_InvoicePaymentFailed{failure = {failure, #domain_Failure{code = <<"declined">>}}}}).
+
 -export([
     all/0,
     groups/0,
@@ -93,10 +96,44 @@
     delete_customer_releases_affinities_test/1
 ]).
 
+-export([
+    record_attempt_test/1,
+    record_attempt_idempotent_test/1,
+    record_attempt_without_affinity_test/1,
+    record_attempt_keeps_last_used_at_test/1,
+    record_attempt_expired_test/1,
+    record_attempt_withdrawal_test/1,
+    record_attempt_foreign_operation_test/1,
+    record_attempt_invalid_test/1,
+    add_payment_status_test/1,
+    finish_operation_succeeded_test/1,
+    finish_operation_max_failures_test/1,
+    finish_operation_once_test/1,
+    finish_operation_withdrawal_test/1
+]).
+
+-export([
+    invoice_event_captured_test/1,
+    invoice_event_statuses_test/1,
+    invoice_event_several_changes_test/1,
+    invoice_event_redelivery_test/1,
+    invoice_event_unknown_change_test/1,
+    invoice_event_undecodable_test/1,
+    invoice_event_time_test/1,
+    event_consumer_retry_test/1,
+    event_consumer_configured_test/1,
+    event_consumer_unreachable_test/1,
+    event_consumer_kafka_test/1,
+    event_consumer_recovery_test/1
+]).
+
 all() ->
     [
         {group, customer_management},
         {group, terminal_affinity},
+        {group, operation_attempt},
+        {group, invoice_events},
+        {group, event_consumer},
         {group, bank_card_storage}
     ].
 
@@ -170,6 +207,38 @@ groups() ->
             release_terminal_affinity_test,
             release_terminal_affinities_by_terminal_test,
             delete_customer_releases_affinities_test
+        ]},
+        {operation_attempt, [parallel], [
+            record_attempt_test,
+            record_attempt_idempotent_test,
+            record_attempt_without_affinity_test,
+            record_attempt_keeps_last_used_at_test,
+            record_attempt_expired_test,
+            record_attempt_withdrawal_test,
+            record_attempt_foreign_operation_test,
+            record_attempt_invalid_test,
+            add_payment_status_test,
+            finish_operation_succeeded_test,
+            finish_operation_max_failures_test,
+            finish_operation_once_test,
+            finish_operation_withdrawal_test
+        ]},
+        {invoice_events, [parallel], [
+            invoice_event_captured_test,
+            invoice_event_statuses_test,
+            invoice_event_several_changes_test,
+            invoice_event_redelivery_test,
+            invoice_event_unknown_change_test,
+            invoice_event_undecodable_test,
+            invoice_event_time_test
+        ]},
+        %% mocks modules and starts consumers: one at a time
+        {event_consumer, [], [
+            event_consumer_retry_test,
+            event_consumer_configured_test,
+            event_consumer_unreachable_test,
+            event_consumer_kafka_test,
+            event_consumer_recovery_test
         ]},
         {bank_card_storage, [parallel], [
             create_bank_card_test,
@@ -1475,7 +1544,667 @@ invalidate_recurrent_token_test(Config) ->
     ?assertEqual(0, length(Tokens)),
     ok.
 
+%% Operation Attempt Tests
+
+%% Every attempt with an affinity setting binds, whatever its outcome turns out to be:
+%% the bindings are in the order of first attempts. The operation is added to the Customer
+%% in the same call.
+record_attempt_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt">>, Client),
+    Payment = payment_ref(CustomerID),
+    Affinity = #domain_RoutingAffinity{max_failures = 3},
+    {ok, #customer_RecordedAttempt{affinity = First}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 31}, Affinity, Client),
+    {ok, #customer_RecordedAttempt{affinity = Second}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 2, {3, 30}, Affinity, Client),
+    ?assert(First#customer_TerminalAffinity.bind_seq < Second#customer_TerminalAffinity.bind_seq),
+    ?assertEqual(0, First#customer_TerminalAffinity.consecutive_failures),
+    %% Not used successfully yet
+    ?assertEqual(First#customer_TerminalAffinity.bound_at, First#customer_TerminalAffinity.last_used_at),
+    {ok, Affinities} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual([{3, 31}, {3, 30}], [affinity_key(A) || A <- Affinities]),
+    ?assertEqual([{3, 31, 3}, {3, 30, 3}], affinity_max_failures(CustomerID)),
+    ?assertEqual(
+        {ok, [{Payment#customer_PaymentRef.invoice_id, Payment#customer_PaymentRef.payment_id}]},
+        payments_of(CustomerID, Party, Client)
+    ),
+    ?assertEqual([1, 2], attempts_of(Payment)),
+    ok.
+
+%% (operation, attempt) is the key: a repeat changes nothing, the same key with another
+%% terminal is a caller error
+record_attempt_idempotent_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-idempotent">>, Client),
+    Payment = payment_ref(CustomerID),
+    Affinity = #domain_RoutingAffinity{},
+    {ok, #customer_RecordedAttempt{affinity = First}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 32}, Affinity, Client),
+    ok = timer:sleep(50),
+    {ok, #customer_RecordedAttempt{affinity = Repeat}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 32}, Affinity, Client),
+    ?assertEqual(First, Repeat),
+    {exception, #base_InvalidRequest{}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 33}, Affinity, Client),
+    ?assertEqual([1], attempts_of(Payment)),
+    {ok, [Live]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(First, Live),
+    ok.
+
+%% A candidate without an affinity setting: the attempt is recorded, nothing is bound
+record_attempt_without_affinity_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-no-affinity">>, Client),
+    Payment = payment_ref(CustomerID),
+    {ok, #customer_RecordedAttempt{affinity = undefined}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 34}, undefined, Client),
+    ?assertEqual({ok, []}, cs_client:get_terminal_affinities(CustomerID, Client)),
+    ?assertEqual([1], attempts_of(Payment)),
+    %% The repeat answers the same
+    {ok, #customer_RecordedAttempt{affinity = undefined}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 34}, undefined, Client),
+    ok.
+
+%% An attempt through a live binding keeps its place and its last_used_at: only a
+%% successful attempt moves it. max_failures follows the latest attempt.
+record_attempt_keeps_last_used_at_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-last-use">>, Client),
+    {ok, Bound} = bind_affinity(CustomerID, Party, 3, 35, undefined, Client),
+    LastUsedAt = affinity_last_used_at(CustomerID),
+    ok = timer:sleep(50),
+    {ok, #customer_RecordedAttempt{affinity = Attempted}} =
+        record_attempt(
+            CustomerID,
+            Party,
+            {payment, payment_ref(CustomerID)},
+            1,
+            {3, 35},
+            #domain_RoutingAffinity{max_failures = 5},
+            Client
+        ),
+    ?assertEqual(Bound#customer_TerminalAffinity.bind_seq, Attempted#customer_TerminalAffinity.bind_seq),
+    ?assertEqual(LastUsedAt, affinity_last_used_at(CustomerID)),
+    ?assertEqual([{3, 35, 5}], affinity_max_failures(CustomerID)),
+    {ok, _} = record_attempt(
+        CustomerID, Party, {payment, payment_ref(CustomerID)}, 1, {3, 35}, #domain_RoutingAffinity{}, Client
+    ),
+    ?assertEqual([{3, 35, null}], affinity_max_failures(CustomerID)),
+    ok.
+
+%% A binding expired by its ttl is released and bound again at the tail
+record_attempt_expired_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-expired">>, Client),
+    Payment = payment_ref(CustomerID),
+    Affinity = #domain_RoutingAffinity{ttl = {since_bound, 86400}},
+    {ok, #customer_RecordedAttempt{affinity = First}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 36}, Affinity, Client),
+    1 = backdate_affinities(CustomerID, ?TEN_DAYS, ?TEN_DAYS),
+    %% The repeat of the recorded attempt does not expire anything
+    {ok, _} = record_attempt(CustomerID, Party, {payment, Payment}, 1, {3, 36}, Affinity, Client),
+    ?assertEqual([], released_affinities(CustomerID)),
+    {ok, #customer_RecordedAttempt{affinity = Second}} =
+        record_attempt(CustomerID, Party, {payment, Payment}, 2, {3, 36}, Affinity, Client),
+    ?assert(Second#customer_TerminalAffinity.bind_seq > First#customer_TerminalAffinity.bind_seq),
+    ?assertEqual([{First#customer_TerminalAffinity.bind_seq, <<"expired">>}], released_affinities(CustomerID)),
+    ok.
+
+record_attempt_withdrawal_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-withdrawal">>, Client),
+    WithdrawalID = <<"wd-attempt-", CustomerID/binary>>,
+    Withdrawal = {withdrawal, #customer_WithdrawalRef{withdrawal_id = WithdrawalID}},
+    {ok, #customer_RecordedAttempt{affinity = #customer_TerminalAffinity{}}} =
+        record_attempt(CustomerID, Party, Withdrawal, 1, {3, 37}, #domain_RoutingAffinity{}, Client),
+    {ok, #customer_CustomerWithdrawalsResponse{withdrawals = [Added]}} =
+        cs_client:get_withdrawals(CustomerID, Party, 10, undefined, Client),
+    ?assertEqual(WithdrawalID, Added#customer_CustomerWithdrawal.withdrawal_id),
+    ?assertEqual(pending, Added#customer_CustomerWithdrawal.status),
+    ok.
+
+%% An operation of another Customer stays theirs
+record_attempt_foreign_operation_test(Config) ->
+    Client = ?config(client, Config),
+    {Owner, Party} = create_affinity_customer(<<"party-attempt-foreign">>, Client),
+    {Other, Party} = create_affinity_customer(<<"party-attempt-foreign">>, Client),
+    Payment = {payment, payment_ref(Owner)},
+    {ok, _} = record_attempt(Owner, Party, Payment, 1, {3, 38}, #domain_RoutingAffinity{}, Client),
+    {exception, #base_InvalidRequest{}} =
+        record_attempt(Other, Party, Payment, 2, {3, 38}, #domain_RoutingAffinity{}, Client),
+    WithdrawalID = <<"wd-attempt-", Owner/binary>>,
+    {ok, ok} = cs_client:add_withdrawal(Owner, WithdrawalID, Party, Client),
+    {exception, #base_InvalidRequest{}} = record_attempt(
+        Other,
+        Party,
+        {withdrawal, #customer_WithdrawalRef{withdrawal_id = WithdrawalID}},
+        1,
+        {3, 38},
+        #domain_RoutingAffinity{},
+        Client
+    ),
+    ?assertEqual({ok, []}, cs_client:get_terminal_affinities(Other, Client)),
+    ok.
+
+record_attempt_invalid_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-attempt-invalid">>, Client),
+    Payment = {payment, payment_ref(CustomerID)},
+    Affinity = #domain_RoutingAffinity{},
+    {exception, #base_InvalidRequest{}} =
+        record_attempt(CustomerID, Party, Payment, 0, {3, 39}, Affinity, Client),
+    {exception, #base_InvalidRequest{}} = record_attempt(
+        CustomerID, Party, Payment, 1, {3, 39}, #domain_RoutingAffinity{max_failures = 0}, Client
+    ),
+    {exception, #base_InvalidRequest{}} = record_attempt(
+        CustomerID, Party, Payment, 1, {3, 39}, #domain_RoutingAffinity{ttl = {since_bound, -1}}, Client
+    ),
+    {exception, #base_InvalidRequest{}} = record_attempt(
+        CustomerID,
+        Party,
+        {payment, #customer_PaymentRef{invoice_id = <<>>, payment_id = <<"1">>}},
+        1,
+        {3, 39},
+        Affinity,
+        Client
+    ),
+    {exception, #customer_CustomerNotFound{}} = record_attempt(
+        CustomerID,
+        #domain_PartyConfigRef{id = <<"party-attempt-invalid-other">>},
+        Payment,
+        1,
+        {3, 39},
+        Affinity,
+        Client
+    ),
+    %% Nothing was written
+    ?assertEqual({ok, []}, payments_of(CustomerID, Party, Client)),
+    ?assertEqual({ok, []}, cs_client:get_terminal_affinities(CustomerID, Client)),
+    ok.
+
+%% An operation is added pending; its final status comes later from its events
+add_payment_status_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-payment-status">>, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = payment_ref(CustomerID),
+    {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
+    {ok, #customer_CustomerPaymentsResponse{payments = [Added]}} =
+        cs_client:get_payments(CustomerID, Party, 10, undefined, Client),
+    ?assertEqual(pending, Added#customer_CustomerPayment.status),
+    ok.
+
+%% Only the last attempt of a succeeded payment succeeded: its binding is used, the earlier
+%% one counts a failure
+finish_operation_succeeded_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-finish-succeeded">>, Client),
+    Payment = {payment, payment_ref(CustomerID)},
+    Affinity = #domain_RoutingAffinity{max_failures = 3},
+    {ok, _} = record_attempt(CustomerID, Party, Payment, 1, {4, 41}, Affinity, Client),
+    {ok, _} = record_attempt(CustomerID, Party, Payment, 2, {4, 40}, Affinity, Client),
+    ok = timer:sleep(50),
+    ?assertEqual({ok, finished}, finish(Payment, succeeded)),
+    {ok, [Failed, Succeeded]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual({{4, 41}, 1}, {affinity_key(Failed), Failed#customer_TerminalAffinity.consecutive_failures}),
+    ?assertEqual({{4, 40}, 0}, {affinity_key(Succeeded), Succeeded#customer_TerminalAffinity.consecutive_failures}),
+    ?assertEqual(Failed#customer_TerminalAffinity.bound_at, Failed#customer_TerminalAffinity.last_used_at),
+    ?assert(last_used_at(Succeeded) > last_used_at(Failed)),
+    {ok, #customer_CustomerPaymentsResponse{payments = [Finished]}} =
+        cs_client:get_payments(CustomerID, Party, 10, undefined, Client),
+    ?assertEqual(succeeded, Finished#customer_CustomerPayment.status),
+    %% A success through the failed one resets its count
+    Next = {payment, payment_ref(CustomerID)},
+    {ok, _} = record_attempt(CustomerID, Party, Next, 1, {4, 41}, Affinity, Client),
+    {ok, finished} = finish(Next, succeeded),
+    {ok, [Reset, _]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(0, Reset#customer_TerminalAffinity.consecutive_failures),
+    ok.
+
+%% Failures in a row release the binding once they reach max_failures; without it they
+%% never do
+finish_operation_max_failures_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-finish-max-failures">>, Client),
+    Fail = fun(Terminal, Affinity) ->
+        Payment = {payment, payment_ref(CustomerID)},
+        {ok, _} = record_attempt(CustomerID, Party, Payment, 1, {4, Terminal}, Affinity, Client),
+        {ok, finished} = finish(Payment, failed)
+    end,
+    {ok, finished} = Fail(42, #domain_RoutingAffinity{max_failures = 2}),
+    {ok, [Bound]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(1, Bound#customer_TerminalAffinity.consecutive_failures),
+    {ok, finished} = Fail(42, #domain_RoutingAffinity{max_failures = 2}),
+    ?assertEqual({ok, []}, cs_client:get_terminal_affinities(CustomerID, Client)),
+    ?assertEqual([{Bound#customer_TerminalAffinity.bind_seq, <<"max_failures">>}], released_affinities(CustomerID)),
+    %% The next attempt binds again, at the tail, with a fresh count
+    {ok, finished} = Fail(42, #domain_RoutingAffinity{}),
+    {ok, finished} = Fail(42, #domain_RoutingAffinity{}),
+    {ok, finished} = Fail(42, #domain_RoutingAffinity{}),
+    {ok, [Rebound]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assert(Rebound#customer_TerminalAffinity.bind_seq > Bound#customer_TerminalAffinity.bind_seq),
+    ?assertEqual(3, Rebound#customer_TerminalAffinity.consecutive_failures),
+    ok.
+
+%% The final status is applied once; an operation nobody recorded is ignored
+finish_operation_once_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-finish-once">>, Client),
+    Payment = {payment, payment_ref(CustomerID)},
+    {ok, _} = record_attempt(CustomerID, Party, Payment, 1, {4, 43}, #domain_RoutingAffinity{}, Client),
+    {ok, finished} = finish(Payment, failed),
+    ?assertEqual({ok, ignored}, finish(Payment, failed)),
+    ?assertEqual({ok, ignored}, finish(Payment, succeeded)),
+    {ok, [Bound]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(1, Bound#customer_TerminalAffinity.consecutive_failures),
+    ?assertEqual({ok, ignored}, finish({payment, payment_ref(CustomerID)}, failed)),
+    ok.
+
+finish_operation_withdrawal_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-finish-withdrawal">>, Client),
+    WithdrawalID = <<"wd-finish-", CustomerID/binary>>,
+    Withdrawal = {withdrawal, #customer_WithdrawalRef{withdrawal_id = WithdrawalID}},
+    {ok, _} = record_attempt(CustomerID, Party, Withdrawal, 1, {4, 44}, #domain_RoutingAffinity{}, Client),
+    {ok, finished} = cs_terminal_affinity_database:finish_operation(
+        {withdrawal, WithdrawalID}, succeeded, now_rfc3339()
+    ),
+    {ok, #customer_CustomerWithdrawalsResponse{withdrawals = [Finished]}} =
+        cs_client:get_withdrawals(CustomerID, Party, 10, undefined, Client),
+    ?assertEqual(succeeded, Finished#customer_CustomerWithdrawal.status),
+    ok.
+
+%% Invoice events
+
+%% A capture as hellgate writes it: the payment change with the time it occurred and the
+%% invoice paid in the same event
+invoice_event_captured_test(Config) ->
+    Client = ?config(client, Config),
+    InvoiceID = <<"cdc-fixture-invoice">>,
+    ok = forget_payment(InvoiceID, <<"1">>),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-fixture">>, Client),
+    Payment = {payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = <<"1">>}},
+    {ok, _} = record_attempt(CustomerID, Party, Payment, 1, {5, 50}, #domain_RoutingAffinity{}, Client),
+    At = <<"2026-12-04T10:00:00Z">>,
+    Event = cs_ct_invoice_event:invoice_event(
+        InvoiceID,
+        [
+            cs_ct_invoice_event:payment_status_changed(<<"1">>, ?CAPTURED, At),
+            cs_ct_invoice_event:invoice_status_changed({paid, #domain_InvoicePaid{}})
+        ],
+        #{event_id => 7, created_at => At}
+    ),
+    ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
+    ?assertEqual([{<<"1">>, succeeded}], payment_statuses(CustomerID, Party, Client)),
+    ok.
+
+%% Captured succeeds, failed and cancelled fail, any other status finishes nothing
+invoice_event_statuses_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-statuses">>, Client),
+    Cases = [
+        {?CAPTURED, succeeded},
+        {?FAILED, failed},
+        {{cancelled, #domain_InvoicePaymentCancelled{}}, failed},
+        {{pending, #domain_InvoicePaymentPending{}}, pending},
+        {{processed, #domain_InvoicePaymentProcessed{}}, pending},
+        {{refunded, #domain_InvoicePaymentRefunded{}}, pending},
+        {{charged_back, #domain_InvoicePaymentChargedBack{}}, pending}
+    ],
+    Expected = lists:map(
+        fun({Status, Final}) ->
+            #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = payment_ref(CustomerID),
+            {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
+            {ok, _} = cs_event_consumer:handle_event(
+                cs_ct_invoice_event:invoice_event(InvoiceID, [
+                    cs_ct_invoice_event:payment_status_changed(PaymentID, Status)
+                ])
+            ),
+            {PaymentID, Final}
+        end,
+        Cases
+    ),
+    ?assertEqual(lists:sort(Expected), lists:sort(payment_statuses(CustomerID, Party, Client))),
+    ok.
+
+%% Payments finished in one event are settled in the order of their changes
+invoice_event_several_changes_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-several">>, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = Failed} = Ref = payment_ref(CustomerID),
+    Captured = <<Failed/binary, "-2">>,
+    Affinity = #domain_RoutingAffinity{max_failures = 3},
+    {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 51}, Affinity, Client),
+    Next = {payment, Ref#customer_PaymentRef{payment_id = Captured}},
+    {ok, _} = record_attempt(CustomerID, Party, Next, 1, {5, 51}, Affinity, Client),
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:invoice_status_changed({unpaid, #domain_InvoiceUnpaid{}}),
+        cs_ct_invoice_event:payment_status_changed(Failed, ?FAILED),
+        cs_ct_invoice_event:payment_status_changed(Captured, ?CAPTURED)
+    ]),
+    ?assertEqual({ok, [finished, finished]}, cs_event_consumer:handle_event(Event)),
+    ?assertEqual(
+        lists:sort([{Failed, failed}, {Captured, succeeded}]),
+        lists:sort(payment_statuses(CustomerID, Party, Client))
+    ),
+    %% the failure counted first, the success reset it
+    {ok, [Bound]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(0, Bound#customer_TerminalAffinity.consecutive_failures),
+    ok.
+
+%% Kafka delivers at least once: a redelivered event changes nothing
+invoice_event_redelivery_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-redelivery">>, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = Ref = payment_ref(CustomerID),
+    {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 52}, #domain_RoutingAffinity{}, Client),
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:payment_status_changed(PaymentID, ?FAILED)
+    ]),
+    ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
+    ?assertEqual({ok, [ignored]}, cs_event_consumer:handle_event(Event)),
+    {ok, [Bound]} = cs_client:get_terminal_affinities(CustomerID, Client),
+    ?assertEqual(1, Bound#customer_TerminalAffinity.consecutive_failures),
+    ok.
+
+%% A change of a kind this damsel does not know yet loses only itself
+invoice_event_unknown_change_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-unknown">>, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = payment_ref(CustomerID),
+    {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
+    %% an InvoiceChange union set to field 999, an i32
+    Unknown = <<8:8, 999:16, 42:32, 0:8>>,
+    Known = cs_ct_invoice_event:encode(
+        {struct, union, {dmsl_payproc_thrift, 'InvoiceChange'}},
+        cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+    ),
+    %% EventPayload.invoice_changes, a list of two structs
+    Payload = <<15:8, 1:16, 12:8, 2:32, Unknown/binary, Known/binary, 0:8>>,
+    Event = cs_ct_invoice_event:sink_event(#{
+        source_ns => <<"invoice">>,
+        source_id => InvoiceID,
+        created_at => now_rfc3339(),
+        format_version => 1,
+        data => {bin, Payload}
+    }),
+    ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
+    ?assertEqual([{PaymentID, succeeded}], payment_statuses(CustomerID, Party, Client)),
+    ok.
+
+invoice_event_undecodable_test(_Config) ->
+    Empty = cs_ct_invoice_event:encode({struct, union, {dmsl_payproc_thrift, 'EventPayload'}}, {invoice_changes, []}),
+    Truncated = <<15:8, 1:16, 12:8, 1:32>>,
+    ?assertMatch({error, _}, cs_event_consumer:handle_event(<<"garbage">>)),
+    ?assertMatch(
+        {error, _},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 2,
+                data => {bin, Empty}
+            })
+        )
+    ),
+    ?assertMatch(
+        {error, _},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {str, <<>>}
+            })
+        )
+    ),
+    ?assertMatch(
+        {error, _},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"invoice">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {bin, Truncated}
+            })
+        )
+    ),
+    %% events of other machines are none of its business
+    ?assertEqual(
+        {ok, []},
+        cs_event_consumer:handle_event(
+            cs_ct_invoice_event:sink_event(#{
+                source_ns => <<"party">>,
+                source_id => <<"i">>,
+                created_at => now_rfc3339(),
+                format_version => 1,
+                data => {bin, <<>>}
+            })
+        )
+    ),
+    ?assertEqual({ok, []}, cs_event_consumer:handle_event(cs_ct_invoice_event:invoice_event(<<"i">>, []))),
+    ok.
+
+%% A success moves last_used_at to when it happened: one applied late does not refresh the
+%% binding, one from a clock ahead does not move it past now
+invoice_event_time_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-event-time">>, Client),
+    Capture = fun(At) ->
+        #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = Ref = payment_ref(CustomerID),
+        {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 53}, #domain_RoutingAffinity{}, Client),
+        BoundUsedAt = affinity_last_used_at(CustomerID),
+        {ok, [finished]} = cs_event_consumer:handle_event(
+            cs_ct_invoice_event:invoice_event(
+                InvoiceID, [cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)], #{
+                    created_at => rfc3339(At)
+                }
+            )
+        ),
+        {BoundUsedAt, affinity_last_used_at(CustomerID)}
+    end,
+    Now = erlang:system_time(microsecond),
+    {UsedAt, Late} = Capture(Now - 3600000000),
+    ?assertEqual(UsedAt, Late),
+    {UsedAt1, Ahead} = Capture(Now + 3600000000),
+    ?assert(Ahead > UsedAt1),
+    ?assertEqual(
+        [{true}],
+        select(
+            "SELECT last_used_at <= clock_timestamp() FROM terminal_affinity "
+            "WHERE customer_id = $1::uuid AND released_at IS NULL",
+            [CustomerID]
+        )
+    ),
+    ok.
+
+%% Event consumer
+
+%% A failure to apply an outcome is retried until it is applied
+event_consumer_retry_test(Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(<<"party-consumer-retry">>, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = payment_ref(CustomerID),
+    {ok, ok} = cs_client:add_payment(CustomerID, InvoiceID, PaymentID, Party, Client),
+    ok = meck:new(cs_terminal_affinity_database, [passthrough]),
+    try
+        ok = meck:expect(
+            cs_terminal_affinity_database,
+            finish_operation,
+            3,
+            meck:seq([{error, unavailable}, meck:exec(fun pool_timeout/3), meck:passthrough()])
+        ),
+        Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+            cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+        ]),
+        ?assertEqual({ok, [finished]}, cs_event_consumer:handle_event(Event)),
+        ?assertEqual(3, meck:num_calls(cs_terminal_affinity_database, finish_operation, 3))
+    after
+        meck:unload(cs_terminal_affinity_database)
+    end,
+    ?assertEqual([{PaymentID, succeeded}], payment_statuses(CustomerID, Party, Client)),
+    ok.
+
+-spec pool_timeout(_, _, _) -> no_return().
+pool_timeout(_Operation, _Status, _At) ->
+    exit(pool_timeout).
+
+%% The consumer runs only where configured
+event_consumer_configured_test(_Config) ->
+    {ok, {_, Unconfigured}} = cs_sup:init([]),
+    ?assertEqual([], [ID || #{id := event_consumer = ID} <- Unconfigured]),
+    ok = application:set_env(cs, event_consumer, #{endpoints => [{"localhost", 1}]}),
+    try
+        {ok, {_, Configured}} = cs_sup:init([]),
+        ?assertMatch(
+            [#{start := {cs_event_consumer_sup, start_link, [#{endpoints := [{"localhost", 1}]}]}}],
+            [Spec || #{id := event_consumer} = Spec <- Configured]
+        )
+    after
+        application:unset_env(cs, event_consumer)
+    end.
+
+%% Without Kafka the consumer keeps failing to start and is started again after each pause,
+%% for as long as it takes, and the service goes on serving
+event_consumer_unreachable_test(Config) ->
+    Client = ?config(client, Config),
+    {ok, Sup} = cs_event_consumer_sup:start_link(#{
+        endpoints => [{"localhost", 1}],
+        topics => [<<"cs-test-unreachable">>],
+        group_id => <<"cs-test-unreachable">>,
+        restart_delay => 1
+    }),
+    try
+        %% well past the restarts an OTP supervisor allows
+        ok = timer:sleep(15000),
+        ?assert(is_process_alive(Sup)),
+        ?assertMatch([{consumer, _, supervisor, _}], brod_supervisor3:which_children(Sup)),
+        {_CustomerID, _Party} = create_affinity_customer(<<"party-consumer-unreachable">>, Client),
+        ok
+    after
+        stop_supervisor(Sup)
+    end,
+    ok.
+
+%% An event published to Kafka finishes the payment
+event_consumer_kafka_test(Config) ->
+    consume_test(<<"party-consumer-kafka">>, fun(_Sup) -> ok end, Config).
+
+%% Started again after failures, the consumer goes on with the events
+event_consumer_recovery_test(Config) ->
+    consume_test(
+        <<"party-consumer-recovery">>,
+        fun(_Sup) -> lists:foreach(fun(_) -> kill_consumer_client() end, lists:seq(1, 3)) end,
+        Config
+    ).
+
+consume_test(PartyID, BeforeEvent, Config) ->
+    Client = ?config(client, Config),
+    {CustomerID, Party} = create_affinity_customer(PartyID, Client),
+    #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID} = Ref = payment_ref(CustomerID),
+    {ok, _} = record_attempt(CustomerID, Party, {payment, Ref}, 1, {5, 54}, #domain_RoutingAffinity{}, Client),
+    Endpoints = [{os:getenv("KAFKA_HOST", "kafka"), 9092}],
+    Topic = <<"cs-test-invoice-", CustomerID/binary>>,
+    TopicConfig = #{
+        name => Topic,
+        num_partitions => 1,
+        replication_factor => 1,
+        assignments => [],
+        configs => []
+    },
+    ok = brod:create_topics(Endpoints, [TopicConfig], #{timeout => 10000}),
+    {ok, Sup} = cs_event_consumer_sup:start_link(#{
+        endpoints => Endpoints,
+        topics => [Topic],
+        group_id => Topic,
+        begin_offset => earliest,
+        restart_delay => 1
+    }),
+    ok = brod:start_client(Endpoints, cs_test_producer, [{auto_start_producers, true}]),
+    try
+        ok = BeforeEvent(Sup),
+        Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+            cs_ct_invoice_event:payment_status_changed(PaymentID, ?CAPTURED)
+        ]),
+        ok = brod:produce_sync(cs_test_producer, Topic, 0, <<"invoice ", InvoiceID/binary>>, Event),
+        ?assertEqual(
+            [{PaymentID, succeeded}],
+            await(fun() -> payment_statuses(CustomerID, Party, Client) end, [{PaymentID, pending}], 90000)
+        )
+    after
+        ok = brod:stop_client(cs_test_producer),
+        stop_supervisor(Sup)
+    end,
+    ok.
+
+%% Kills the running client of the consumer, once there is one
+kill_consumer_client() ->
+    Pid = await(fun() -> whereis(cs_event_consumer_client) end, undefined, 30000),
+    true = is_pid(Pid),
+    MRef = erlang:monitor(process, Pid),
+    true = exit(Pid, kill),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    end.
+
 %% Internal functions
+
+%% The payment finished as its event would tell
+finish({payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID}}, Status) ->
+    PaymentStatus =
+        case Status of
+            succeeded -> ?CAPTURED;
+            failed -> ?FAILED
+        end,
+    Event = cs_ct_invoice_event:invoice_event(InvoiceID, [
+        cs_ct_invoice_event:payment_status_changed(PaymentID, PaymentStatus)
+    ]),
+    {ok, [Result]} = cs_event_consumer:handle_event(Event),
+    {ok, Result}.
+
+now_rfc3339() ->
+    rfc3339(erlang:system_time(microsecond)).
+
+rfc3339(Microseconds) ->
+    genlib_rfc3339:format(Microseconds, microsecond).
+
+payment_statuses(CustomerID, PartyRef, Client) ->
+    {ok, #customer_CustomerPaymentsResponse{payments = Payments}} =
+        cs_client:get_payments(CustomerID, PartyRef, 100, undefined, Client),
+    [{PaymentID, Status} || #customer_CustomerPayment{payment_id = PaymentID, status = Status} <- Payments].
+
+await(Fun, Pending, Timeout) when Timeout > 0 ->
+    case Fun() of
+        Pending ->
+            ok = timer:sleep(200),
+            await(Fun, Pending, Timeout - 200);
+        Result ->
+            Result
+    end;
+await(Fun, _Pending, _Timeout) ->
+    Fun().
+
+stop_supervisor(Pid) ->
+    MRef = erlang:monitor(process, Pid),
+    true = unlink(Pid),
+    true = exit(Pid, shutdown),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    end.
+
+%% The fixture's payment, left by an earlier run against the same database
+forget_payment(InvoiceID, PaymentID) ->
+    Ref = "SELECT id FROM payment_ref WHERE invoice_id = $1 AND payment_id = $2",
+    {ok, _} = epg_pool:query(
+        default_pool, "DELETE FROM operation_attempt WHERE payment_ref_id IN (" ++ Ref ++ ")", [InvoiceID, PaymentID]
+    ),
+    {ok, _} = epg_pool:query(
+        default_pool, "DELETE FROM payment_ref WHERE invoice_id = $1 AND payment_id = $2", [InvoiceID, PaymentID]
+    ),
+    ok.
 
 create_affinity_customer(PartyID, Client) ->
     PartyRef = #domain_PartyConfigRef{id = PartyID},
@@ -1496,6 +2225,20 @@ bind_affinity(CustomerID, PartyRef, ProviderID, TerminalID, Ttl, Payment, Client
             ttl = Ttl,
             payment = Payment,
             party_ref = PartyRef
+        },
+        Client
+    ).
+
+record_attempt(CustomerID, PartyRef, Operation, Attempt, {ProviderID, TerminalID}, Affinity, Client) ->
+    cs_client:record_attempt(
+        #customer_RecordAttemptParams{
+            customer_id = CustomerID,
+            party_ref = PartyRef,
+            operation = Operation,
+            attempt = Attempt,
+            provider_ref = #domain_ProviderRef{id = ProviderID},
+            terminal_ref = #domain_TerminalRef{id = TerminalID},
+            affinity = Affinity
         },
         Client
     ).
@@ -1591,6 +2334,38 @@ affinity_last_used_at(CustomerID) ->
         """,
     [{LastUsedAt}] = select(Query, [CustomerID]),
     LastUsedAt.
+
+%% Attempt numbers recorded for the payment
+attempts_of(#customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID}) ->
+    Query =
+        """
+        SELECT a.attempt
+        FROM operation_attempt a
+        JOIN payment_ref pr ON pr.id = a.payment_ref_id
+        WHERE pr.invoice_id = $1
+          AND pr.payment_id = $2
+        ORDER BY a.attempt
+        """,
+    [Attempt || {Attempt} <- select(Query, [InvoiceID, PaymentID])].
+
+%% Live bindings with their max_failures, in bind order; refs are stored JSON-encoded
+affinity_max_failures(CustomerID) ->
+    Query =
+        """
+        SELECT provider_ref, terminal_ref, max_failures
+        FROM terminal_affinity
+        WHERE customer_id = $1::uuid
+          AND released_at IS NULL
+        ORDER BY bind_seq
+        """,
+    [
+        {ref_id(ProviderRef), ref_id(TerminalRef), MaxFailures}
+     || {ProviderRef, TerminalRef, MaxFailures} <- select(Query, [CustomerID])
+    ].
+
+ref_id(Json) ->
+    #{<<"id">> := ID} = jsone:decode(Json),
+    ID.
 
 backdate_affinities(CustomerID, BoundAge, LastUsedAge) ->
     Query =

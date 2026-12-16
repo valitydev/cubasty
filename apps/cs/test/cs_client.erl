@@ -24,6 +24,7 @@
     add_external_id/4,
     get_terminal_affinities/2,
     bind_terminal_affinity/2,
+    record_attempt/2,
     release_terminal_affinity/2,
     release_terminal_affinities_by_terminal/3
 ]).
@@ -140,6 +141,11 @@ get_terminal_affinities(CustomerID, Client) ->
     {ok, dmsl_customer_thrift:'TerminalAffinity'()} | {exception, term()} | {error, term()}.
 bind_terminal_affinity(Params, Client) ->
     cs_client_api:call(customer_management, 'BindTerminalAffinity', [Params], Client).
+
+-spec record_attempt(dmsl_customer_thrift:'RecordAttemptParams'(), cs_client_api:t()) ->
+    {ok, dmsl_customer_thrift:'RecordedAttempt'()} | {exception, term()} | {error, term()}.
+record_attempt(Params, Client) ->
+    cs_client_api:call(customer_management, 'RecordAttempt', [Params], Client).
 
 -spec release_terminal_affinity(dmsl_customer_thrift:'ReleaseTerminalAffinityParams'(), cs_client_api:t()) ->
     {ok, ok} | {exception, term()} | {error, term()}.

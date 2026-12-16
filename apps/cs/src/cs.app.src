@@ -16,6 +16,8 @@
         prometheus,
         prometheus_cowboy,
         jsone,
+        brod,
+        mg_proto,
         opentelemetry_api,
         opentelemetry_exporter,
         opentelemetry

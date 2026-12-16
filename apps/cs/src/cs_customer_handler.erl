@@ -286,6 +286,36 @@ do_handle_function('BindTerminalAffinity', {Params}, _Context, _Options) ->
         {error, Reason} ->
             woody_error:raise(system, {internal, Reason})
     end;
+do_handle_function(
+    'RecordAttempt', {#customer_RecordAttemptParams{customer_id = CustomerID} = Params}, _Context, _Options
+) ->
+    maybe
+        ok ?= cs_customer:validate_id(CustomerID),
+        {ok, Affinity} ?= cs_terminal_affinity:record_attempt(Params),
+        {ok, #customer_RecordedAttempt{affinity = cs_mapper:maybe_terminal_affinity_to_thrift(Affinity)}}
+    else
+        {error, not_found} ->
+            woody_error:raise(business, #customer_CustomerNotFound{});
+        {error, invalid_request} ->
+            woody_error:raise(business, #base_InvalidRequest{errors = [<<"invalid ttl">>]});
+        {error, invalid_max_failures} ->
+            woody_error:raise(business, #base_InvalidRequest{errors = [<<"invalid max_failures">>]});
+        {error, invalid_operation} ->
+            woody_error:raise(business, #base_InvalidRequest{errors = [<<"invalid operation">>]});
+        {error, invalid_attempt} ->
+            woody_error:raise(business, #base_InvalidRequest{errors = [<<"invalid attempt">>]});
+        %% Permanent: the operation is already recorded for another Customer
+        {error, operation_of_other_customer} ->
+            woody_error:raise(business, #base_InvalidRequest{
+                errors = [<<"operation belongs to another customer">>]
+            });
+        {error, attempt_conflict} ->
+            woody_error:raise(business, #base_InvalidRequest{
+                errors = [<<"attempt is already recorded with another terminal">>]
+            });
+        {error, Reason} ->
+            woody_error:raise(system, {internal, Reason})
+    end;
 do_handle_function('ReleaseTerminalAffinity', {Params}, _Context, _Options) ->
     #customer_ReleaseTerminalAffinityParams{
         customer_id = CustomerID,
